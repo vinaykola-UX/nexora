@@ -187,15 +187,23 @@ export class XAIProvider implements LLMProvider {
         lastError = `HTTP ${response.status}: ${sanitizedErr.slice(0, 200)}`;
         console.warn(`[XAIProvider] Key ${attemptNumber} failed with status ${response.status}`);
 
-        // Check if error is recoverable and we have another key to try
+        // Check if error is recoverable and we have another key to try.
+        // Note: xAI returns HTTP 400 (invalid-argument) for incorrect API keys.
+        const errLower = errorDetails.toLowerCase();
+        const isKeyError =
+          errLower.includes('incorrect api key') ||
+          errLower.includes('invalid api key') ||
+          errLower.includes('api key not valid');
+
         const isRecoverable =
           response.status === 429 || // Rate limited
           response.status === 401 || // Auth issue on key 1
           response.status === 403 || // Permission issue on key 1
+          (response.status === 400 && isKeyError) || // xAI invalid key returned as 400
           (response.status >= 500 && response.status < 600); // Temporary provider 5xx
 
         if (!isRecoverable && i === 0 && keysToTry.length > 1) {
-          // If non-recoverable (e.g. 400 bad request), trying key 2 won't help unless key-related
+          // If non-recoverable (e.g. malformed prompt payload), trying key 2 won't help
           break;
         }
       } catch (fetchErr: any) {

@@ -47,6 +47,7 @@ export interface ChunkItem {
 }
 
 export interface RankedChunk {
+  id?: number;
   content: string;
   title: string;
   subject: string;
@@ -298,6 +299,7 @@ export class ADSSearchPipeline {
       if (totalScore > 0) {
         const chunk = this.indexedChunks[chunkIdx];
         const ranked: RankedChunk = {
+          id: chunk.id,
           content: chunk.content,
           title: chunk.title,
           subject: chunk.subject,

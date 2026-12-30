@@ -700,23 +700,23 @@ export class AIController {
       );
 
     if (needsRetrieval && allChunks && allChunks.length > 0) {
+      // Launch Vectorize semantic search concurrently with ADS indexing/search
+      const vectorPromise = (env.VECTORIZE && env.AI)
+        ? semanticSearch(message, AI_LIMITS.MAX_RETRIEVED_CHUNKS * 2, env).catch((vecErr: any) => {
+            console.warn('[AIController] Vectorize search error in handleChat:', vecErr?.message);
+            return null;
+          })
+        : Promise.resolve(null);
+
       // Stage A: ADS Search Pipeline (Hash Table + AVL + GraphRAG + Max Heap + Merge Sort)
       const pipeline = ADSSearchPipeline.getInstance();
       pipeline.buildIndex(allChunks);
       const adsSearchResult = pipeline.search(message, AI_LIMITS.MAX_RETRIEVED_CHUNKS * 2, debug);
       const adsRankedResults = adsSearchResult.results;
 
-      // Stage B: Vectorize Semantic Search (if Vectorize and AI bindings available)
-      let vectorResult: any = null;
-      let vectorAvailable = false;
-      if (env.VECTORIZE && env.AI) {
-        try {
-          vectorResult = await semanticSearch(message, AI_LIMITS.MAX_RETRIEVED_CHUNKS * 2, env);
-          vectorAvailable = vectorResult.vectorStatus === 'success';
-        } catch (vecErr: any) {
-          console.warn('[AIController] Vectorize search error in handleChat:', vecErr?.message);
-        }
-      }
+      // Stage B: Await Vectorize Semantic Search result
+      const vectorResult: any = await vectorPromise;
+      const vectorAvailable = Boolean(vectorResult && vectorResult.vectorStatus === 'success');
 
       // Stage C: Hybrid Ranking (ADS + Vectorize signals)
       const chunkIdToRow = new Map<number, any>();
@@ -726,10 +726,12 @@ export class AIController {
 
       const adsSignals: Array<{ chunkId: number; adsScore: number }> = [];
       for (const r of adsRankedResults) {
-        for (const row of allChunks) {
-          if (row.content === r.content && row.id) {
-            adsSignals.push({ chunkId: row.id, adsScore: r.relevanceScore });
-            break;
+        if (r.id) {
+          adsSignals.push({ chunkId: r.id, adsScore: r.relevanceScore });
+        } else {
+          const matchedRow = allChunks.find((row) => row.content === r.content && row.id);
+          if (matchedRow?.id) {
+            adsSignals.push({ chunkId: matchedRow.id, adsScore: r.relevanceScore });
           }
         }
       }
@@ -1043,14 +1045,17 @@ export class AIController {
 
     const combinedSystemPrompt = `${systemInstruction}\n\n${securityRules}`;
 
-    const candidateModels = [
-      env.AI_MODEL,
-      '@cf/meta/llama-3.2-3b-instruct',
-      '@cf/meta/llama-3.2-1b-instruct',
-      '@cf/meta/llama-3-8b-instruct',
-      '@cf/mistral/mistral-7b-instruct-v0.2',
-      '@cf/qwen/qwen1.5-7b-chat',
-    ].filter(Boolean) as string[];
+    const candidateModels = Array.from(
+      new Set(
+        [
+          env.AI_MODEL,
+          '@cf/meta/llama-3.2-3b-instruct',
+          '@cf/meta/llama-3.2-1b-instruct',
+          '@cf/meta/llama-3-8b-instruct',
+          '@cf/mistral/mistral-7b-instruct-v0.2',
+        ].filter(Boolean) as string[]
+      )
+    );
 
     let activeModel = env.XAI_MODEL || XAI_DEFAULTS.DEFAULT_MODEL;
     let providerName = 'xai';
@@ -1100,6 +1105,7 @@ export class AIController {
 
     // Secondary Fallback: Workers AI (if xAI keys are not configured or both failed)
     if (!generatedText && env.AI && typeof env.AI.run === 'function') {
+      const fallbackErrors: string[] = [];
       for (const candidate of candidateModels) {
         try {
           const response = await env.AI.run(candidate, {
@@ -1122,8 +1128,10 @@ export class AIController {
             break;
           }
         } catch (aiErr: any) {
-          aiErrorMessage = aiErr?.message || String(aiErr);
-          console.warn(`[AIController] Fallback model ${candidate} returned:`, aiErrorMessage);
+          const errStr = aiErr?.message || String(aiErr);
+          fallbackErrors.push(`${candidate}: ${errStr}`);
+          aiErrorMessage = fallbackErrors.join(' | ');
+          console.warn(`[AIController] Fallback model ${candidate} returned:`, errStr);
         }
       }
     }

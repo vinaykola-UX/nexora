@@ -22,12 +22,14 @@ import {
 } from './chat_types';
 
 export class ChatStorage {
+  private static schemaInitialized = false;
+
   /**
    * Initializes private D1 chat tables and indexes if they do not exist.
-   * Safe and non-destructive.
+   * Safe and non-destructive. Cached per isolate to avoid DDL on every call.
    */
   public static async ensureTables(db: any): Promise<void> {
-    if (!db) return;
+    if (!db || this.schemaInitialized) return;
 
     try {
       // 1. chat_conversations
@@ -67,6 +69,8 @@ export class ChatStorage {
         CREATE INDEX IF NOT EXISTS idx_chat_messages_user 
         ON chat_messages(firebase_uid, created_at DESC)
       `).run();
+
+      this.schemaInitialized = true;
     } catch (err) {
       console.warn('[ChatStorage] ensureTables warning:', err);
     }
