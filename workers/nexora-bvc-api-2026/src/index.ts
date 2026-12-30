@@ -111,8 +111,16 @@ const ALLOWED_HOSTS = new Set([
   'www.bvcecautonomous.com',
 ]);
 
+let trustedSitesSchemaInitialized = false;
+let cachedTrustedSites: { sites: TrustedSite[]; expiresAt: number } | null = null;
+const TRUSTED_SITES_CACHE_TTL_MS = 60_000;
+
+function invalidateTrustedSitesCache(): void {
+  cachedTrustedSites = null;
+}
+
 async function ensureTrustedSitesTable(env?: Env): Promise<void> {
-  if (!env?.DB) return;
+  if (!env?.DB || trustedSitesSchemaInitialized) return;
   try {
     await env.DB.prepare(
       `CREATE TABLE IF NOT EXISTS trusted_sites (
@@ -133,6 +141,7 @@ async function ensureTrustedSitesTable(env?: Env): Promise<void> {
       }
     }
 
+    trustedSitesSchemaInitialized = true;
   } catch (e) {
     console.warn('[Nexora Worker] ensureTrustedSitesTable warning:', e);
   }
@@ -159,6 +168,10 @@ async function getActiveTrustedSites(
       .filter((s) => s.url.length > 0);
   }
 
+  if (cachedTrustedSites && cachedTrustedSites.expiresAt > Date.now()) {
+    return cachedTrustedSites.sites;
+  }
+
   if (env?.DB) {
     try {
       await ensureTrustedSitesTable(env);
@@ -167,13 +180,18 @@ async function getActiveTrustedSites(
       ).all<TrustedSite>();
 
       if (results && results.length > 0) {
-        return results.map((r) => ({
+        const mapped = results.map((r) => ({
           id: r.id,
           url: r.url,
           label: r.label || r.url,
           verified: Boolean(r.verified),
           created_at: r.created_at,
         }));
+        cachedTrustedSites = {
+          sites: mapped,
+          expiresAt: Date.now() + TRUSTED_SITES_CACHE_TTL_MS,
+        };
+        return mapped;
       }
     } catch (e) {
       console.warn('[Nexora Worker] getActiveTrustedSites error:', e);
@@ -185,7 +203,7 @@ async function getActiveTrustedSites(
 
 const USER_AGENT =
   'NexoraBot/1.0 (+https://bvcec.edu.in; BVC Engineering College AI Assistant)';
-const FETCH_TIMEOUT_MS = 7500;
+const FETCH_TIMEOUT_MS = 3000;
 const MAX_RESULTS = 5;
 const MAX_QUESTION_LENGTH = 500;
 const DEFAULT_ADMIN_SECRET = 'nexora-admin-secure-key-2026';
@@ -525,7 +543,7 @@ async function searchOfficialSources(
 // ---------------------------------------------------------------------------
 
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     // Handle CORS preflight
     if (request.method === 'OPTIONS') {
       return new Response(null, {
@@ -1384,6 +1402,7 @@ export default {
               ).bind(clean, label).run();
             }
 
+            invalidateTrustedSitesCache();
             const updatedSites = await getActiveTrustedSites(env);
             return jsonResponse({
               success: true,
@@ -1426,6 +1445,7 @@ export default {
               const clean = targetUrl.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
               await env.DB.prepare(`DELETE FROM trusted_sites WHERE url = ?`).bind(clean).run();
             }
+            invalidateTrustedSitesCache();
             const updatedSites = await getActiveTrustedSites(env);
             return jsonResponse({
               success: true,
@@ -2843,80 +2863,106 @@ export default {
           detectedIntent === 'CASUAL' ||
           detectedIntent === 'SMALL_TALK';
 
-        // Fetch D1 chunks ONLY when academic retrieval is needed
-        let allRows: any[] = [];
-        if (!isCasual && env.DB) {
-          try {
-            const { results } = await env.DB.prepare(
+        const needsPortalSearch =
+          !isCasual && (webAccess || detectedIntent === 'COLLEGE_INFO' || detectedIntent === 'WEB_SEARCH');
+        const requestedConvId = body?.conversation_id || body?.conversationId;
+
+        // Run independent pre-flight lookups in parallel (D1 chunks, trusted sites, auth)
+        const chunksPromise = (!isCasual && env.DB)
+          ? env.DB.prepare(
               `SELECT c.id, c.document_id, c.content, d.title, d.subject, d.unit, c.chunk_index
                FROM chunks c
                JOIN documents d ON c.document_id = d.id
                ORDER BY d.unit ASC, c.chunk_index ASC`
-            ).all<D1ChunkRow>();
-            allRows = results || [];
-          } catch (d1Err: any) {
-            console.error('[Nexora Worker] D1 Fetch Error for AI Chat:', d1Err?.message || d1Err);
-          }
-        }
+            ).all<D1ChunkRow>()
+              .then((res) => res.results || [])
+              .catch((d1Err: any) => {
+                console.error('[Nexora Worker] D1 Fetch Error for AI Chat:', d1Err?.message || d1Err);
+                return [] as D1ChunkRow[];
+              })
+          : Promise.resolve([] as D1ChunkRow[]);
 
-        // Live Multi-Website Search Grounding
-        let portalResults: SearchResult[] = [];
-        let portalSources: SourceInfo[] = [];
-        const activeTrustedSites = await getActiveTrustedSites(env, customSites);
+        const trustedSitesPromise = needsPortalSearch
+          ? getActiveTrustedSites(env, customSites)
+          : Promise.resolve([] as TrustedSite[]);
 
-        if (!isCasual && (webAccess || detectedIntent === 'COLLEGE_INFO' || detectedIntent === 'WEB_SEARCH')) {
-          try {
-            const portalSearch = await searchOfficialSources(trimmedMessage, activeTrustedSites, env);
-            portalResults = portalSearch.results || [];
-            portalSources = portalSearch.sources || [];
-          } catch (pErr: any) {
-            console.warn('[Nexora Worker] Live Portal Search Error in chat:', pErr?.message || pErr);
-          }
-        }
+        const authPromise = FirebaseAuthGuard.authenticate(request, {
+          environment: env.ENVIRONMENT,
+        }).catch(() => null);
+
+        const [allRows, activeTrustedSites, studentUser] = await Promise.all([
+          chunksPromise,
+          trustedSitesPromise,
+          authPromise,
+        ]);
+
+        // Run live portal search and memory retrieval in parallel
+        const portalSearchPromise = needsPortalSearch
+          ? searchOfficialSources(trimmedMessage, activeTrustedSites, env)
+              .then((portalSearch) => ({
+                results: portalSearch.results || [],
+                sources: portalSearch.sources || [],
+              }))
+              .catch((pErr: any) => {
+                console.warn('[Nexora Worker] Live Portal Search Error in chat:', pErr?.message || pErr);
+                return { results: [] as SearchResult[], sources: [] as SourceInfo[] };
+              })
+          : Promise.resolve({ results: [] as SearchResult[], sources: [] as SourceInfo[] });
 
         // ---------------------------------------------------------------------
         // Memory & Identity Layer (Additive, Authenticated via Firebase)
         // ---------------------------------------------------------------------
-        let studentUser: AuthenticatedFirebaseUser | null = null;
-        try {
-          studentUser = await FirebaseAuthGuard.authenticate(request, {
-            environment: env.ENVIRONMENT,
-          });
-        } catch (_) {}
+        const memoryPromise = (studentUser && env.DB)
+          ? (async () => {
+              let studentMemories: string[] = [];
+              let conversationSummary: string | undefined = undefined;
+              let relevantPastContext: Array<{ title: string; content: string }> = [];
+              let isMemoryActive = false;
 
-        let studentMemories: string[] = [];
-        let conversationSummary: string | undefined = undefined;
-        let relevantPastContext: Array<{ title: string; content: string }> = [];
-        let isMemoryActive = false;
-        const requestedConvId = body?.conversation_id || body?.conversationId;
+              try {
+                const [memEnabled, conv] = await Promise.all([
+                  MemoryStorage.isMemoryEnabled(env.DB, studentUser.uid),
+                  requestedConvId
+                    ? MemoryStorage.getConversation(env.DB, studentUser.uid, requestedConvId)
+                    : Promise.resolve(null),
+                ]);
 
-        if (studentUser && env.DB) {
-          try {
-            isMemoryActive = await MemoryStorage.isMemoryEnabled(env.DB, studentUser.uid);
+                isMemoryActive = memEnabled;
+                if (conv?.summary) {
+                  conversationSummary = conv.summary;
+                }
 
-            if (isMemoryActive) {
-              const activeMems = await MemoryStorage.searchRelevantMemories(env.DB, studentUser.uid, trimmedMessage, 5);
-              studentMemories = activeMems.map((m) => m.memory_text);
-
-              relevantPastContext = await MemoryStorage.searchRelevantPastConversations(
-                env.DB,
-                studentUser.uid,
-                requestedConvId,
-                trimmedMessage,
-                2
-              );
-            }
-
-            if (requestedConvId) {
-              const conv = await MemoryStorage.getConversation(env.DB, studentUser.uid, requestedConvId);
-              if (conv?.summary) {
-                conversationSummary = conv.summary;
+                if (isMemoryActive && !isCasual) {
+                  const [activeMems, pastCtx] = await Promise.all([
+                    MemoryStorage.searchRelevantMemories(env.DB, studentUser.uid, trimmedMessage, 5),
+                    MemoryStorage.searchRelevantPastConversations(
+                      env.DB,
+                      studentUser.uid,
+                      requestedConvId,
+                      trimmedMessage,
+                      2
+                    ),
+                  ]);
+                  studentMemories = activeMems.map((m) => m.memory_text);
+                  relevantPastContext = pastCtx;
+                }
+              } catch (mErr) {
+                console.warn('[Nexora Worker] Memory retrieval non-fatal error:', mErr);
               }
-            }
-          } catch (mErr) {
-            console.warn('[Nexora Worker] Memory retrieval non-fatal error:', mErr);
-          }
-        }
+
+              return { studentMemories, conversationSummary, relevantPastContext, isMemoryActive };
+            })()
+          : Promise.resolve({
+              studentMemories: [] as string[],
+              conversationSummary: undefined as string | undefined,
+              relevantPastContext: [] as Array<{ title: string; content: string }>,
+              isMemoryActive: false,
+            });
+
+        const [portalData, memoryData] = await Promise.all([portalSearchPromise, memoryPromise]);
+        const portalResults = portalData.results;
+        const portalSources = portalData.sources;
+        const { studentMemories, conversationSummary, relevantPastContext, isMemoryActive } = memoryData;
 
         const chatResponse = await controller.handleChat({
           message: trimmedMessage,
@@ -2934,114 +2980,118 @@ export default {
         });
 
         // ---------------------------------------------------------------------
-        // Post-Generation: Safe Asynchronous Persistence & Memory Extraction
+        // Post-Generation: Non-Blocking Persistence via ctx.waitUntil()
         // ---------------------------------------------------------------------
         let activeConvId = requestedConvId;
         if (studentUser && env.DB && chatResponse.answer) {
-          try {
-            if (!activeConvId) {
-              const autoTitle = MemoryManager.generateTitle(trimmedMessage);
-              const newConv = await MemoryStorage.createConversation(env.DB, studentUser.uid, autoTitle);
-              activeConvId = newConv.id;
-            } else {
-              const existingConv = await MemoryStorage.getConversation(env.DB, studentUser.uid, activeConvId);
+          if (!activeConvId) {
+            activeConvId = crypto.randomUUID ? crypto.randomUUID() : `conv_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+          }
+          const finalConvId = activeConvId;
+          const uid = studentUser.uid;
+          const db = env.DB;
+          const conversationHistory = body?.conversation || [];
+          const userMsgId = body?.message_id || body?.user_message_id;
+          const assistantMsgId = body?.assistant_message_id;
+
+          const persistWork = (async () => {
+            try {
+              const existingConv = requestedConvId
+                ? await MemoryStorage.getConversation(db, uid, finalConvId)
+                : null;
               if (!existingConv) {
                 const autoTitle = MemoryManager.generateTitle(trimmedMessage);
-                await MemoryStorage.createConversation(env.DB, studentUser.uid, autoTitle, activeConvId);
+                await MemoryStorage.createConversation(db, uid, autoTitle, finalConvId);
               }
-            }
 
-            // 1. Persist user message
-            await MemoryStorage.saveMessage(env.DB, studentUser.uid, activeConvId, 'user', trimmedMessage);
+              // 1 & 2. Persist user & assistant messages
+              await MemoryStorage.saveMessage(db, uid, finalConvId, 'user', trimmedMessage);
+              await MemoryStorage.saveMessage(
+                db,
+                uid,
+                finalConvId,
+                'assistant',
+                chatResponse.answer,
+                JSON.stringify({ tool: chatResponse.tool, sources: chatResponse.sources })
+              );
 
-            // 2. Persist assistant response
-            await MemoryStorage.saveMessage(
-              env.DB,
-              studentUser.uid,
-              activeConvId,
-              'assistant',
-              chatResponse.answer,
-              JSON.stringify({ tool: chatResponse.tool, sources: chatResponse.sources })
-            );
-
-            // 3. Rolling summary if conversation turns >= 8
-            const conversationHistory = body?.conversation || [];
-            if (conversationHistory.length >= 8) {
-              const fullMessages = [
-                ...conversationHistory,
-                { role: 'user', content: trimmedMessage },
-                { role: 'assistant', content: chatResponse.answer },
-              ];
-              const updatedSummary = MemoryManager.updateRollingSummary(fullMessages, conversationSummary);
-              if (updatedSummary && updatedSummary !== conversationSummary) {
-                await MemoryStorage.updateConversationSummary(env.DB, studentUser.uid, activeConvId, updatedSummary);
-              }
-            }
-
-            // 4. Selective memory extraction if memory is enabled
-            if (isMemoryActive) {
-              const extraction = MemoryManager.extractMemories(trimmedMessage, chatResponse.answer);
-              if (extraction.shouldRemember && extraction.memories.length > 0) {
-                for (const mem of extraction.memories) {
-                  await MemoryStorage.upsertMemory(env.DB, studentUser.uid, {
-                    text: mem.text,
-                    category: mem.category,
-                    importance: mem.importance,
-                    sourceConversationId: activeConvId,
-                  });
+              // 3. Rolling summary if conversation turns >= 8
+              if (conversationHistory.length >= 8) {
+                const fullMessages = [
+                  ...conversationHistory,
+                  { role: 'user', content: trimmedMessage },
+                  { role: 'assistant', content: chatResponse.answer },
+                ];
+                const updatedSummary = MemoryManager.updateRollingSummary(fullMessages, conversationSummary);
+                if (updatedSummary && updatedSummary !== conversationSummary) {
+                  await MemoryStorage.updateConversationSummary(db, uid, finalConvId, updatedSummary);
                 }
               }
-            }
 
-            // 5. Cloud-synced chat history persistence (chat_conversations & chat_messages)
-            try {
-              const userMsgId = body?.message_id || body?.user_message_id;
-              const assistantMsgId = body?.assistant_message_id;
-
-              await ChatStorage.createConversation(env.DB, studentUser.uid, {
-                id: activeConvId,
-                title: MemoryManager.generateTitle(trimmedMessage),
-              });
-
-              await ChatStorage.saveMessage(env.DB, studentUser.uid, {
-                id: userMsgId,
-                conversation_id: activeConvId,
-                role: 'user',
-                content: trimmedMessage,
-              });
-
-              await ChatStorage.saveMessage(env.DB, studentUser.uid, {
-                id: assistantMsgId,
-                conversation_id: activeConvId,
-                role: 'assistant',
-                content: chatResponse.answer,
-              });
-            } catch (chatStorageErr) {
-              console.warn('[Nexora Worker] ChatStorage sync error (non-fatal):', chatStorageErr);
-            }
-
-            // 6. Cognitive feedback & concept hotspot tracking (subject_concept_insights)
-            try {
-              const matchedDoc = (chatResponse.document as any) || (chatResponse.documents && (chatResponse.documents as any[])[0]);
-              if (matchedDoc && typeof matchedDoc === 'object') {
-                const subjCode = (matchedDoc.subject || matchedDoc.subject_code || '').trim().toUpperCase();
-                const unitNum = parseInt(String(matchedDoc.unit || '1'), 10) || 1;
-                const topicStr = (matchedDoc.topic || MemoryManager.generateTitle(trimmedMessage) || trimmedMessage.slice(0, 50)).trim();
-                if (subjCode && topicStr) {
-                  await env.DB.prepare(
-                    `INSERT INTO subject_concept_insights (subject_code, unit, concept_topic, query_count, last_queried_at)
-                     VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)
-                     ON CONFLICT(subject_code, unit, concept_topic)
-                     DO UPDATE SET query_count = query_count + 1, last_queried_at = CURRENT_TIMESTAMP`
-                  ).bind(subjCode, unitNum, topicStr).run();
+              // 4. Selective memory extraction if memory is enabled
+              if (isMemoryActive) {
+                const extraction = MemoryManager.extractMemories(trimmedMessage, chatResponse.answer);
+                if (extraction.shouldRemember && extraction.memories.length > 0) {
+                  for (const mem of extraction.memories) {
+                    await MemoryStorage.upsertMemory(db, uid, {
+                      text: mem.text,
+                      category: mem.category,
+                      importance: mem.importance,
+                      sourceConversationId: finalConvId,
+                    });
+                  }
                 }
               }
-            } catch (conceptErr) {
-              console.warn('[Nexora Worker] Concept hotspot tracking notice (non-fatal):', conceptErr);
+
+              // 5. Cloud-synced chat history persistence (chat_conversations & chat_messages)
+              try {
+                await ChatStorage.createConversation(db, uid, {
+                  id: finalConvId,
+                  title: MemoryManager.generateTitle(trimmedMessage),
+                });
+
+                await ChatStorage.saveMessage(db, uid, {
+                  id: userMsgId,
+                  conversation_id: finalConvId,
+                  role: 'user',
+                  content: trimmedMessage,
+                });
+
+                await ChatStorage.saveMessage(db, uid, {
+                  id: assistantMsgId,
+                  conversation_id: finalConvId,
+                  role: 'assistant',
+                  content: chatResponse.answer,
+                });
+              } catch (chatStorageErr) {
+                console.warn('[Nexora Worker] ChatStorage sync error (non-fatal):', chatStorageErr);
+              }
+
+              // 6. Cognitive feedback & concept hotspot tracking (subject_concept_insights)
+              try {
+                const matchedDoc = (chatResponse.document as any) || (chatResponse.documents && (chatResponse.documents as any[])[0]);
+                if (matchedDoc && typeof matchedDoc === 'object') {
+                  const subjCode = (matchedDoc.subject || matchedDoc.subject_code || '').trim().toUpperCase();
+                  const unitNum = parseInt(String(matchedDoc.unit || '1'), 10) || 1;
+                  const topicStr = (matchedDoc.topic || MemoryManager.generateTitle(trimmedMessage) || trimmedMessage.slice(0, 50)).trim();
+                  if (subjCode && topicStr) {
+                    await db.prepare(
+                      `INSERT INTO subject_concept_insights (subject_code, unit, concept_topic, query_count, last_queried_at)
+                       VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP)
+                       ON CONFLICT(subject_code, unit, concept_topic)
+                       DO UPDATE SET query_count = query_count + 1, last_queried_at = CURRENT_TIMESTAMP`
+                    ).bind(subjCode, unitNum, topicStr).run();
+                  }
+                }
+              } catch (conceptErr) {
+                console.warn('[Nexora Worker] Concept hotspot tracking notice (non-fatal):', conceptErr);
+              }
+            } catch (postErr) {
+              console.warn('[Nexora Worker] Post-generation persistence error (non-fatal):', postErr);
             }
-          } catch (postErr) {
-            console.warn('[Nexora Worker] Post-generation persistence error (non-fatal):', postErr);
-          }
+          })();
+
+          ctx.waitUntil(persistWork);
         }
 
         const responsePayload = {
